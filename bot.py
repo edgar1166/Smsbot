@@ -320,32 +320,75 @@ def _short_content(cached: dict[str, Any] | None) -> str:
     return f"[{cached.get('content_type') or 'сообщение'}]"
 
 
+def _author_hint(cached: dict[str, Any] | None, message: Message | None = None) -> str:
+    username = (cached or {}).get("sender_username")
+    if not username and message and message.from_user:
+        username = getattr(message.from_user, "username", None)
+    if username:
+        return f" (автор: @{html.escape(str(username))})"
+
+    sender_name = (cached or {}).get("sender_name")
+    if not sender_name and message and message.from_user:
+        sender_name = _user_display_name(message.from_user)
+    if sender_name:
+        short_name = str(sender_name).split(" (", 1)[0].strip()
+        return f" (автор: {html.escape(short_name)})"
+    return ""
+
+
 def format_deleted_report(cached_items: list[dict[str, Any] | None]) -> str:
     """Compact report: deletion time, who deleted, quoted text."""
     deleted_at = datetime.now().astimezone().strftime("%d.%m.%Y %H:%M:%S")
 
-    author_hint = ""
+    hint = ""
     for cached in cached_items:
-        if not cached:
-            continue
-        username = cached.get("sender_username")
-        if username:
-            author_hint = f" (автор: @{html.escape(str(username))})"
-            break
-        sender_name = cached.get("sender_name")
-        if sender_name:
-            short_name = str(sender_name).split(" (", 1)[0].strip()
-            author_hint = f" (автор: {html.escape(short_name)})"
-            break
+        if cached:
+            hint = _author_hint(cached)
+            if hint:
+                break
 
     lines: list[str] = [
         f"🗑 {deleted_at}",
-        f"Кто удалил: неизвестно — Telegram не сообщает{author_hint}",
+        f"Кто удалил: неизвестно — Telegram не сообщает{hint}",
     ]
     for cached in cached_items[:10]:
         lines.append(f"<blockquote>{html.escape(_short_content(cached))}</blockquote>")
     if len(cached_items) > 10:
         lines.append(f"<i>…и ещё {len(cached_items) - 10} сообщений</i>")
+    return "\n".join(lines)
+
+
+def format_edited_report(cached_old: dict[str, Any] | None, message: Message) -> str:
+    """Compact report: edit time, who edited, old quote -> new quote."""
+    edited_at = datetime.now().astimezone().strftime("%d.%m.%Y %H:%M:%S")
+    hint = _author_hint(cached_old, message)
+
+    new_content = _short_content(
+        {
+            "text": message.text,
+            "caption": message.caption,
+            "content_type": message.content_type,
+            "raw_json": message.model_dump_json(exclude_none=True),
+        }
+    )
+
+    lines: list[str] = [
+        f"✏️ {edited_at}",
+        f"Кто изменил: неизвестно — Telegram не сообщает{hint}",
+    ]
+    if cached_old:
+        lines.extend(
+            [
+                "Было:",
+                f"<blockquote>{html.escape(_short_content(cached_old))}</blockquote>",
+            ]
+        )
+    lines.extend(
+        [
+            "Стало:",
+            f"<blockquote>{html.escape(new_content)}</blockquote>",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -547,6 +590,19 @@ async def main() -> None:
             message.chat.id,
             message.message_id,
         )
+        cached_old = fetch_cached_message(
+            conn,
+            message.business_connection_id or "unknown",
+            message.chat.id,
+            message.message_id,
+        )
+        owner_id = state["owner_id"]
+        if owner_id is not None:
+            report = format_edited_report(cached_old, message)
+            try:
+                await bot.send_message(owner_id, report)
+            except Exception:
+                log.exception("Failed to send edit report to OWNER_ID")
         try:
             save_business_message(conn, message)
         except Exception:
